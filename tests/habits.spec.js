@@ -1,0 +1,216 @@
+import { test, expect } from '@playwright/test'
+
+const storageKey = 'daywell.habits.v1'
+
+async function createHabit(page, name = 'Read before bed') {
+  await page.getByRole('button', { name: 'New habit', exact: true }).click()
+  await page.getByLabel('Habit name').fill(name)
+  await page.getByRole('button', { name: 'Create habit', exact: true }).click()
+  await expect(page.getByRole('dialog')).toHaveCount(0)
+}
+
+test('create and edit a daily habit with preferences, preserving it across refreshes', async ({ page }) => {
+  await page.goto('/')
+  await expect(page.getByRole('heading', { name: 'A fresh start, just for you.' })).toBeVisible()
+  await expect(page.getByRole('note')).toContainText('Saved on this browser only')
+  await page.getByRole('button', { name: 'New habit', exact: true }).click()
+  await expect(page.getByLabel('Habit name')).toBeFocused()
+  await page.getByLabel('Habit name').fill('  Read before bed  ')
+  await page.getByLabel('Description').fill('A few pages to wind down.')
+  await page.getByLabel('Category', { exact: true }).selectOption('Learning')
+  await page.getByLabel('Time of day', { exact: true }).selectOption('Evening')
+  await page.getByRole('radio', { name: 'Book', exact: true }).check()
+  await page.getByRole('radio', { name: 'Purple', exact: true }).check()
+  await page.getByRole('button', { name: 'Create habit', exact: true }).click()
+
+  const card = page.getByRole('list', { name: 'Your habits' }).getByRole('listitem')
+  await expect(card).toHaveCount(1)
+  await expect(card.getByRole('heading')).toHaveText('Read before bed')
+  await expect(card).toContainText('Learning')
+  await expect(card).toContainText('Evening')
+  await expect(card.locator('.habit-icon')).toHaveClass(/tone-purple/)
+  await expect(card.getByRole('button', { name: 'Mark Read before bed complete', exact: true })).toBeEnabled()
+  await page.reload()
+  await expect(card.getByRole('heading')).toHaveText('Read before bed')
+
+  await page.getByRole('button', { name: 'Edit habit: Read before bed', exact: true }).click()
+  await expect(page.getByRole('radio', { name: 'Book', exact: true })).toBeChecked()
+  await expect(page.getByRole('radio', { name: 'Purple', exact: true })).toBeChecked()
+  await page.getByLabel('Habit name').fill('Read a chapter')
+  await page.getByLabel('Description').fill('')
+  await page.getByRole('button', { name: 'Save changes', exact: true }).click()
+  await page.reload()
+  await expect(card.getByRole('heading')).toHaveText('Read a chapter')
+  await expect(card).not.toContainText('A few pages to wind down.')
+  await expect(card).toHaveCount(1)
+})
+
+test('new icon choices fit a narrow form and a skincare selection survives refresh', async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 740 })
+  await page.goto('/')
+  await page.getByRole('button', { name: 'New habit', exact: true }).click()
+  await page.getByLabel('Habit name').fill('Nighttime skincare')
+  await page.getByLabel('Time of day', { exact: true }).selectOption('Night')
+  await page.getByLabel('Category', { exact: true }).selectOption('Personal')
+  for (const label of ['Exercise', 'Sleep', 'Meals', 'Music', 'Self-care', 'Skincare']) {
+    await page.getByRole('radio', { name: label, exact: true }).check()
+  }
+  const dialog = page.getByRole('dialog')
+  expect(await dialog.evaluate((element) => element.scrollWidth <= element.clientWidth)).toBe(true)
+  await page.getByRole('button', { name: 'Create habit', exact: true }).click()
+  await expect(dialog).toHaveCount(0)
+  await page.reload()
+  await expect(page.getByRole('list', { name: 'Your habits' })).toContainText('Nighttime skincare')
+  await page.getByRole('button', { name: 'Edit habit: Nighttime skincare', exact: true }).click()
+  await expect(page.getByRole('radio', { name: 'Skincare', exact: true })).toBeChecked()
+  await expect(page.getByLabel('Time of day', { exact: true })).toHaveValue('Night')
+})
+
+test('archive, restore, cancel deletion, and permanently delete a habit', async ({ page }) => {
+  await page.goto('/')
+  await createHabit(page)
+  await page.getByRole('link', { name: 'My habits', exact: true }).click()
+  await expect(page.getByRole('heading', { level: 1 })).toHaveText('Your habits. Your pace.')
+  await page.getByRole('button', { name: 'Archive habit: Read before bed', exact: true }).click()
+  await expect(page.getByRole('list', { name: 'Your habits' })).toHaveCount(0)
+  await page.reload()
+  await page.getByRole('button', { name: 'Archived', exact: true }).click()
+  await expect(page.getByRole('heading', { name: 'Read before bed', exact: true })).toBeVisible()
+
+  await page.getByRole('link', { name: 'Today', exact: true }).click()
+  await expect(page.getByRole('list', { name: 'Your habits' })).toHaveCount(0)
+  await page.getByRole('link', { name: 'My habits', exact: true }).click()
+  await page.getByRole('button', { name: 'Restore habit: Read before bed', exact: true }).click()
+  await page.getByRole('button', { name: 'Active', exact: true }).click()
+  await expect(page.getByRole('heading', { name: 'Read before bed', exact: true })).toBeVisible()
+
+  await page.getByRole('button', { name: 'Delete habit: Read before bed', exact: true }).click()
+  await expect(page.getByRole('dialog')).toContainText('You cannot undo this')
+  await expect(page.getByRole('button', { name: 'Keep habit', exact: true })).toBeFocused()
+  await page.getByRole('button', { name: 'Keep habit', exact: true }).click()
+  await expect(page.getByRole('heading', { name: 'Read before bed', exact: true })).toBeVisible()
+  await page.getByRole('button', { name: 'Delete habit: Read before bed', exact: true }).click()
+  await page.getByRole('button', { name: 'Delete permanently', exact: true }).click()
+  await page.reload()
+  await expect(page.getByRole('list', { name: 'Your habits' })).toHaveCount(0)
+  await page.getByRole('button', { name: 'Archived', exact: true }).click()
+  await expect(page.getByRole('heading', { name: 'No archived habits.', exact: true })).toBeVisible()
+})
+
+for (const period of ['Afternoon', 'Night']) {
+  test(`${period} habits can be saved, filtered, and moved to another time of day`, async ({ page }) => {
+    await page.goto('/')
+    await createHabit(page, 'Morning walk')
+    await page.getByRole('button', { name: 'New habit', exact: true }).click()
+    await page.getByLabel('Habit name').fill('Read a book')
+    await page.getByLabel('Time of day', { exact: true }).selectOption(period)
+    await page.getByRole('button', { name: 'Create habit', exact: true }).click()
+    await expect(page.getByRole('dialog')).toHaveCount(0)
+    await page.reload()
+    await page.getByRole('button', { name: period, exact: true }).click()
+
+    const cards = page.getByRole('list', { name: 'Your habits' }).getByRole('listitem')
+    await expect(cards).toHaveCount(1)
+    await expect(cards).toContainText('Read a book')
+    await expect(cards).toContainText(period)
+    await expect(page.getByRole('heading', { name: 'Morning walk', exact: true })).toHaveCount(0)
+
+    const nextPeriod = period === 'Afternoon' ? 'Night' : 'Afternoon'
+    await page.getByRole('button', { name: 'Edit habit: Read a book', exact: true }).click()
+    await expect(page.getByLabel('Time of day', { exact: true })).toHaveValue(period)
+    await page.getByLabel('Time of day', { exact: true }).selectOption(nextPeriod)
+    await page.getByRole('button', { name: 'Save changes', exact: true }).click()
+    await expect(page.getByRole('dialog')).toHaveCount(0)
+    await page.reload()
+    await page.getByRole('button', { name: nextPeriod, exact: true }).click()
+    await expect(cards).toHaveCount(1)
+    await expect(cards).toContainText(nextPeriod)
+    await page.getByRole('button', { name: period, exact: true }).click()
+    await expect(page.getByRole('heading', { name: `No ${period.toLowerCase()} habits yet.`, exact: true })).toBeVisible()
+    await page.getByRole('button', { name: 'All habits', exact: true }).click()
+    await expect(cards).toHaveCount(2)
+  })
+}
+
+test('blank names are rejected and cancelling a form does not save changes', async ({ page }) => {
+  await page.goto('/')
+  await page.getByRole('button', { name: 'New habit', exact: true }).click()
+  await page.getByLabel('Habit name').fill('   ')
+  await page.getByRole('button', { name: 'Create habit', exact: true }).click()
+  await expect(page.getByRole('alert')).toHaveText('Give your habit a name.')
+  expect(await page.evaluate((key) => localStorage.getItem(key), storageKey)).toBeNull()
+  await page.getByLabel('Habit name').fill('Not saved')
+  await page.keyboard.press('Escape')
+  await expect(page.getByRole('dialog')).toHaveCount(0)
+  await expect(page.getByRole('button', { name: 'New habit', exact: true })).toBeFocused()
+  await createHabit(page)
+  await page.getByRole('button', { name: 'Edit habit: Read before bed', exact: true }).click()
+  await page.getByLabel('Habit name').fill('Discard this edit')
+  await page.getByRole('button', { name: 'Cancel', exact: true }).click()
+  await page.reload()
+  await expect(page.getByRole('heading', { name: 'Read before bed', exact: true })).toBeVisible()
+  await expect(page.getByRole('heading', { name: 'Discard this edit', exact: true })).toHaveCount(0)
+})
+
+test('sample data never mixes with saved habits', async ({ page }) => {
+  await page.goto('/')
+  await createHabit(page, 'My own habit')
+  await page.getByRole('button', { name: 'View sample day' }).click()
+  await expect(page.getByRole('list', { name: 'Sample habits' }).getByRole('listitem')).toHaveCount(5)
+  await expect(page.getByRole('heading', { name: 'My own habit', exact: true })).toHaveCount(0)
+  await page.getByRole('button', { name: 'Back to my habits' }).click()
+  await expect(page.getByRole('heading', { name: 'My own habit', exact: true })).toBeVisible()
+  const saved = await page.evaluate((key) => JSON.parse(localStorage.getItem(key)), storageKey)
+  expect(saved.habits).toHaveLength(1)
+  expect(saved.habits[0].name).toBe('My own habit')
+})
+
+test('failed writes leave existing data intact and allow a retry', async ({ page }) => {
+  await page.goto('/')
+  await createHabit(page, 'Existing habit')
+  await page.evaluate(() => {
+    const originalSetItem = Storage.prototype.setItem
+    window.failHabitSave = true
+    Storage.prototype.setItem = function (key, value) {
+      if (key === 'daywell.habits.v1' && window.failHabitSave) {
+        throw new DOMException('Storage full', 'QuotaExceededError')
+      }
+      return originalSetItem.call(this, key, value)
+    }
+  })
+  await page.getByRole('button', { name: 'New habit', exact: true }).click()
+  await page.getByLabel('Habit name').fill('Retry this habit')
+  await page.getByRole('button', { name: 'Create habit', exact: true }).click()
+  await expect(page.getByRole('dialog')).toBeVisible()
+  await expect(page.getByRole('alert')).toContainText('Your changes could not be saved')
+  const saved = await page.evaluate((key) => JSON.parse(localStorage.getItem(key)), storageKey)
+  expect(saved.habits.map((habit) => habit.name)).toEqual(['Existing habit'])
+  await page.evaluate(() => { window.failHabitSave = false })
+  await page.getByRole('button', { name: 'Create habit', exact: true }).click()
+  await expect(page.getByRole('dialog')).toHaveCount(0)
+  await page.reload()
+  await expect(page.getByRole('list', { name: 'Your habits' }).getByRole('listitem')).toHaveCount(2)
+})
+
+test('invalid saved records are not overwritten or rendered as habits', async ({ page }) => {
+  const corrupted = JSON.stringify({ version: 1, habits: [{ id: 'broken' }] })
+  await page.addInitScript(({ key, value }) => localStorage.setItem(key, value), { key: storageKey, value: corrupted })
+  await page.goto('/')
+  await expect(page.getByRole('alert')).toContainText('Saved habits could not be read')
+  await expect(page.getByRole('button', { name: 'New habit', exact: true })).toBeDisabled()
+  expect(await page.evaluate((key) => localStorage.getItem(key), storageKey)).toBe(corrupted)
+})
+
+test('forms and managed habits fit narrow screens, including long names', async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 740 })
+  await page.goto('/')
+  await page.getByRole('button', { name: 'New habit', exact: true }).click()
+  await page.getByLabel('Habit name').fill('A'.repeat(80))
+  const dialog = page.getByRole('dialog')
+  expect(await dialog.evaluate((element) => element.scrollWidth <= element.clientWidth)).toBe(true)
+  await page.getByRole('button', { name: 'Create habit', exact: true }).click()
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true)
+  await page.getByRole('link', { name: 'My habits', exact: true }).click()
+  await expect(page.getByRole('button', { name: /^Archive habit:/ })).toBeVisible()
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true)
+})

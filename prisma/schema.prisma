@@ -1,0 +1,182 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum TrackingType {
+  CHECKOFF
+  QUANTITY
+}
+
+enum HabitCategory {
+  WELLBEING
+  LEARNING
+  MOVEMENT
+  MINDFULNESS
+  WORK
+  PERSONAL
+}
+
+enum HabitPeriod {
+  MORNING
+  AFTERNOON
+  EVENING
+  NIGHT
+}
+
+enum HabitIcon {
+  LEAF
+  WATER
+  FOCUS
+  MOVE
+  READ
+  JOURNAL
+  SKINCARE
+  EXERCISE
+  SLEEP
+  MEALS
+  MUSIC
+  SELFCARE
+}
+
+enum HabitTone {
+  BLUE
+  PURPLE
+  ORANGE
+  AMBER
+  PINK
+}
+
+model User {
+  id           String        @id @default(uuid()) @db.Uuid
+  email        String        @unique @db.VarChar(254)
+  passwordHash String        @db.VarChar(255)
+  timeZone     String        @default("UTC") @db.VarChar(100)
+  createdAt    DateTime      @default(now()) @db.Timestamptz(3)
+  updatedAt    DateTime      @updatedAt @db.Timestamptz(3)
+  habits       Habit[]
+  sessions     Session[]
+  weeklyResets WeeklyReset[]
+}
+
+model WeeklyReset {
+  id         String   @id @default(uuid()) @db.Uuid
+  userId     String   @db.Uuid
+  weekStart  DateTime @db.Date
+  from       DateTime @db.Date
+  through    DateTime @db.Date
+  note       String   @default("") @db.VarChar(1000)
+  adjustment Json?
+  revision   Int      @default(0)
+  updatedAt  DateTime @updatedAt @db.Timestamptz(3)
+  user       User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, weekStart])
+}
+
+model Session {
+  id        String    @id @default(uuid()) @db.Uuid
+  userId    String    @db.Uuid
+  tokenHash String    @unique @db.Char(64)
+  expiresAt DateTime  @db.Timestamptz(3)
+  revokedAt DateTime? @db.Timestamptz(3)
+  createdAt DateTime  @default(now()) @db.Timestamptz(3)
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([expiresAt])
+}
+
+model Habit {
+  id              String                @id @default(uuid()) @db.Uuid
+  userId          String                @db.Uuid
+  name            String                @db.VarChar(80)
+  description     String                @default("") @db.VarChar(200)
+  category        HabitCategory         @default(WELLBEING)
+  period          HabitPeriod           @default(MORNING)
+  icon            HabitIcon             @default(LEAF)
+  tone            HabitTone             @default(BLUE)
+  tracking        TrackingType          @default(CHECKOFF)
+  unit            String?               @db.VarChar(20)
+  target          Float?
+  busyDayTarget   Float?
+  weekdays        Int[]                 @default([1, 2, 3, 4, 5, 6, 0])
+  weeklyTarget    Int?
+  startDate       DateTime              @db.Date
+  archived        Boolean               @default(false)
+  revision        Int                   @default(0)
+  createdAt       DateTime              @default(now()) @db.Timestamptz(3)
+  updatedAt       DateTime              @updatedAt @db.Timestamptz(3)
+  user            User                  @relation(fields: [userId], references: [id], onDelete: Cascade)
+  checkIns        CheckIn[]
+  scheduleChanges HabitScheduleChange[]
+  targetChanges   HabitTargetChange[]
+  activeChanges   HabitActivityChange[]
+  pauses          HabitPause[]
+
+  @@unique([id, userId, tracking])
+  @@index([userId, archived])
+}
+
+model HabitScheduleChange {
+  id            String   @id @default(uuid()) @db.Uuid
+  habitId       String   @db.Uuid
+  effectiveDate DateTime @db.Date
+  weekdays      Int[]
+  weeklyTarget  Int?
+  habit         Habit    @relation(fields: [habitId], references: [id], onDelete: Cascade)
+
+  @@unique([habitId, effectiveDate])
+}
+
+model HabitTargetChange {
+  id            String   @id @default(uuid()) @db.Uuid
+  habitId       String   @db.Uuid
+  effectiveDate DateTime @db.Date
+  target        Float
+  busyDayTarget Float?
+  habit         Habit    @relation(fields: [habitId], references: [id], onDelete: Cascade)
+
+  @@unique([habitId, effectiveDate])
+}
+
+model HabitActivityChange {
+  id            String   @id @default(uuid()) @db.Uuid
+  habitId       String   @db.Uuid
+  effectiveDate DateTime @db.Date
+  active        Boolean
+  habit         Habit    @relation(fields: [habitId], references: [id], onDelete: Cascade)
+
+  @@unique([habitId, effectiveDate])
+}
+
+model HabitPause {
+  id        String   @id @default(uuid()) @db.Uuid
+  habitId   String   @db.Uuid
+  startDate DateTime @db.Date
+  endDate   DateTime @db.Date
+  habit     Habit    @relation(fields: [habitId], references: [id], onDelete: Cascade)
+
+  @@unique([habitId, startDate])
+}
+
+model CheckIn {
+  id            String       @id @default(uuid()) @db.Uuid
+  habitId       String       @db.Uuid
+  userId        String       @db.Uuid
+  date          DateTime     @db.Date
+  tracking      TrackingType
+  amount        Float?
+  unit          String?      @db.VarChar(20)
+  target        Float?
+  busyDayTarget Float?
+  createdAt     DateTime     @default(now()) @db.Timestamptz(3)
+  updatedAt     DateTime     @updatedAt @db.Timestamptz(3)
+  habit         Habit        @relation(fields: [habitId, userId, tracking], references: [id, userId, tracking], onDelete: Cascade, onUpdate: Restrict)
+
+  @@unique([habitId, date])
+  @@index([userId, date])
+}

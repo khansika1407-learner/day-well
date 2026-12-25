@@ -1,0 +1,660 @@
+import { test, expect } from '@playwright/test'
+import { randomUUID } from 'node:crypto'
+import { createDatabaseClient } from '../server/db.js'
+
+const password = 'A long test password 42'
+const localKey = 'daywell.habits.v1'
+
+test.beforeEach(async ({ page }) => {
+  await page.clock.install({ time: new Date('2026-12-25T10:00:00Z') })
+})
+
+async function signup(page, email = `${randomUUID()}@example.test`) {
+  await page.getByRole('button', { name: 'Sign in', exact: true }).click()
+  await page.getByRole('button', { name: 'New here? Create an account' }).click()
+  await page.getByLabel('Email address').fill(email)
+  await page.getByLabel('Password', { exact: true }).fill(password)
+  await page.getByLabel('Confirm password', { exact: true }).fill(password)
+  await page.getByRole('button', { name: 'Create account', exact: true }).click()
+  await expect(page.getByRole('dialog')).toHaveCount(0)
+  await expect(page.getByRole('note')).toContainText(`Account storage: ${email}`)
+  await expect(page.getByRole('button', { name: 'New habit', exact: true })).toBeEnabled()
+  return email
+}
+
+async function login(page, email) {
+  await page.getByRole('button', { name: 'Sign in', exact: true }).click()
+  await page.getByLabel('Email address').fill(email)
+  await page.getByLabel('Password', { exact: true }).fill(password)
+  await page.getByRole('dialog').getByRole('button', { name: 'Sign in', exact: true }).click()
+  await expect(page.getByRole('dialog')).toHaveCount(0)
+  await expect(page.getByRole('button', { name: 'New habit', exact: true })).toBeEnabled()
+}
+
+async function createHabit(page, name) {
+  await page.getByRole('link', { name: 'Today', exact: true }).click()
+  await page.getByRole('button', { name: 'New habit', exact: true }).click()
+  await page.getByLabel('Habit name').fill(name)
+  await page.getByRole('button', { name: 'Create habit', exact: true }).click()
+  await expect(page.getByRole('dialog')).toHaveCount(0)
+  await expect(page.getByRole('heading', { name, exact: true })).toBeVisible()
+}
+
+test('browser habits stay separate from account data across signup, reload, logout, and login', async ({ page, context }) => {
+  await page.goto('/')
+  await createHabit(page, 'Browser reading')
+  const saved = await page.evaluate((key) => localStorage.getItem(key), localKey)
+  const email = await signup(page)
+  await expect(page.getByRole('heading', { name: 'Browser reading', exact: true })).toHaveCount(0)
+  await createHabit(page, 'Account reading')
+  await page.getByRole('button', { name: 'Mark Account reading complete', exact: true }).click()
+  await expect(page.getByRole('button', { name: 'Undo completion for Account reading', exact: true })).toBeVisible()
+  expect(await page.evaluate((key) => localStorage.getItem(key), localKey)).toBe(saved)
+  expect(await page.evaluate(() => JSON.stringify(localStorage))).not.toContain('Account reading')
+  expect(await page.evaluate(() => document.cookie)).not.toContain('daywell_session')
+  expect((await context.cookies()).find((cookie) => cookie.name === 'daywell_session')?.httpOnly).toBe(true)
+  await page.reload()
+  await expect(page.getByRole('button', { name: 'Undo completion for Account reading', exact: true })).toBeVisible()
+  await page.getByRole('button', { name: 'Log out', exact: true }).click()
+  await expect(page.getByRole('heading', { name: 'Browser reading', exact: true })).toBeVisible()
+  await expect(page.getByRole('heading', { name: 'Account reading', exact: true })).toHaveCount(0)
+  await login(page, email)
+  await expect(page.getByRole('button', { name: 'Undo completion for Account reading', exact: true })).toBeVisible()
+})
+
+test('account weekly habits persist check-offs and pending goals without creating daily obligations', async ({ page }) => {
+  await page.goto('/')
+  await signup(page)
+  await page.getByRole('button', { name: 'New habit', exact: true }).click()
+  await page.getByLabel('Habit name').fill('Account flexible exercise')
+  await page.getByLabel('Schedule type').selectOption('weekly')
+  await page.getByLabel('Days per week', { exact: true }).fill('3')
+  await page.getByRole('button', { name: 'Create habit', exact: true }).click()
+  await page.getByRole('button', { name: 'Mark Account flexible exercise complete', exact: true }).click()
+  await expect(page.getByRole('list', { name: 'Your flexible weekly habits', exact: true })).toContainText('1 / 3 completed days')
+  await expect(page.getByRole('img', { name: "0% of today's habits fully completed", exact: true })).toBeVisible()
+  await page.getByRole('button', { name: 'Edit habit: Account flexible exercise', exact: true }).click()
+  await page.getByLabel('Days per week', { exact: true }).fill('2')
+  await page.getByRole('button', { name: 'Save changes', exact: true }).click()
+  await expect(page.getByRole('dialog')).toHaveCount(0)
+  await page.reload()
+  await expect(page.getByRole('list', { name: 'Your flexible weekly habits', exact: true })).toContainText('1 / 3 completed days')
+  await page.getByRole('button', { name: 'Edit habit: Account flexible exercise', exact: true }).click()
+  await expect(page.getByLabel('Days per week', { exact: true })).toHaveValue('2')
+  await page.getByLabel('Description').fill('Pending goal stays intact.')
+  await page.getByRole('button', { name: 'Save changes', exact: true }).click()
+  await page.getByRole('link', { name: 'Week', exact: true }).click()
+  await expect(page.getByRole('region', { name: 'Flexible weekly goals', exact: true })).toContainText('1 / 3 completed days')
+  await page.getByRole('button', { name: 'Account flexible exercise on 2026-12-25: Full completion', exact: true }).click()
+  await page.getByLabel('Completed on this date', { exact: true }).uncheck()
+  await page.getByRole('button', { name: 'Save check-in', exact: true }).click()
+  await expect(page.getByRole('region', { name: 'Flexible weekly goals', exact: true })).toContainText('0 / 3 completed days')
+  expect(await page.evaluate(() => JSON.stringify(localStorage))).not.toContain('Account flexible exercise')
+})
+
+test('account pause planning persists, protects stale screens, and cancels future breaks', async ({ page }) => {
+  await page.goto('/')
+  await signup(page)
+  await createHabit(page, 'Account walking')
+  const original = (await (await page.request.get('/api/habits')).json()).habits[0]
+  await page.getByRole('link', { name: 'My habits', exact: true }).click()
+  await page.getByRole('button', { name: 'Manage pauses for Account walking', exact: true }).click()
+  await page.getByLabel('Pause from', { exact: true }).fill('2026-12-26')
+  await page.getByLabel('Through (last paused day)', { exact: true }).fill('2026-12-28')
+  await page.getByRole('button', { name: 'Save pause', exact: true }).click()
+  await expect(page.getByRole('dialog')).toHaveCount(0)
+  await page.reload()
+  await expect(page.getByRole('list', { name: 'Your habits', exact: true })).toContainText('Next pause: 2026-12-26 to 2026-12-28')
+  const stale = await page.request.post(`/api/habits/${original.id}/pauses`, {
+    headers: { Origin: new URL(page.url()).origin, 'If-Match': `"${original.revision}"` },
+    data: { startDate: '2026-12-29', endDate: '2026-12-30' },
+  })
+  expect(stale.status()).toBe(412)
+  await page.getByRole('button', { name: 'Manage pauses for Account walking', exact: true }).click()
+  await page.getByRole('button', { name: 'Cancel pause starting 2026-12-26', exact: true }).click()
+  await expect(page.getByRole('dialog')).toHaveCount(0)
+  await page.reload()
+  await expect(page.getByRole('list', { name: 'Your habits', exact: true })).not.toContainText('Next pause:')
+  expect(await page.evaluate(() => JSON.stringify(localStorage))).not.toContain('Account walking')
+})
+
+test.describe('time-zone setting changes', () => {
+  test.use({ timezoneId: 'Asia/Kolkata' })
+
+  async function changeZone(page, zone) {
+    await page.getByRole('button', { name: 'Time-zone settings', exact: true }).click()
+    await page.getByLabel('Tracking time zone', { exact: true }).selectOption(zone)
+    await page.getByRole('button', { name: 'Preview change', exact: true }).click()
+    await page.getByRole('button', { name: 'Confirm time-zone change', exact: true }).click()
+  }
+
+  test('account time-zone changes persist without altering independent browser preferences or dated records', async ({ page }) => {
+    await page.goto('/')
+    await changeZone(page, 'Pacific/Honolulu')
+    await expect(page.getByRole('dialog')).toHaveCount(0)
+    await createHabit(page, 'Browser walking')
+    const original = await page.evaluate((key) => localStorage.getItem(key), localKey)
+    await signup(page)
+    await createHabit(page, 'Account walking')
+    await page.getByRole('button', { name: 'Mark Account walking complete', exact: true }).click()
+    await changeZone(page, 'Pacific/Kiritimati')
+    await expect(page.getByRole('dialog')).toHaveCount(0)
+    await expect(page.locator('.tracking-note').first()).toContainText('Pacific/Kiritimati')
+    await page.getByRole('button', { name: 'Mark Account walking complete', exact: true }).click()
+    await page.reload()
+    await expect(page.getByRole('button', { name: 'Undo completion for Account walking', exact: true })).toBeVisible()
+    const history = await (await page.request.get('/api/check-ins?from=2026-12-25&to=2026-12-26')).json()
+    expect(history.checkIns.map((entry) => entry.date)).toEqual(['2026-12-25', '2026-12-26'])
+    expect(await page.evaluate((key) => localStorage.getItem(key), localKey)).toBe(original)
+    await page.getByRole('button', { name: 'Log out', exact: true }).click()
+    await expect(page.locator('.tracking-note').first()).toContainText('Pacific/Honolulu')
+    await expect(page.getByRole('heading', { name: 'Browser walking', exact: true })).toBeVisible()
+  })
+
+  test('changing a time zone hides other account tabs and closes their stale editors', async ({ page, context }) => {
+    await page.goto('/')
+    await signup(page)
+    await createHabit(page, 'Shared routine')
+    const other = await context.newPage()
+    await other.clock.install({ time: new Date('2026-12-25T10:00:00Z') })
+    await other.goto('/')
+    await expect(other.getByRole('heading', { name: 'Shared routine', exact: true })).toBeVisible()
+    await other.getByRole('button', { name: 'Edit habit: Shared routine', exact: true }).click()
+    await other.getByLabel('Description').fill('Opened in the old zone')
+    await changeZone(page, 'Pacific/Kiritimati')
+    await expect(page.getByRole('dialog')).toHaveCount(0)
+    await expect(other.getByRole('heading', { name: 'Your account is safely hidden.', exact: true })).toBeVisible()
+    await expect(other.getByRole('dialog')).toHaveCount(0)
+    await other.getByRole('button', { name: 'Retry connection', exact: true }).click()
+    await expect(other.getByRole('heading', { name: 'Shared routine', exact: true })).toBeVisible()
+    await expect(other.locator('.tracking-note').first()).toContainText('Pacific/Kiritimati')
+  })
+
+  test('a server-side zone change blocks a stale calendar write even without a tab notification', async ({ page }) => {
+    await page.goto('/')
+    await signup(page)
+    await createHabit(page, 'Stale calendar')
+    const { user } = await (await page.request.get('/api/auth/me')).json()
+    const result = await page.request.patch('/api/auth/settings', {
+      headers: { Origin: new URL(page.url()).origin },
+      data: { expectedTimeZone: user.timeZone, timeZone: 'Pacific/Kiritimati' },
+    })
+    expect(result.status()).toBe(200)
+    await page.getByRole('button', { name: 'Mark Stale calendar complete', exact: true }).click()
+    await expect(page.getByRole('heading', { name: 'Your account is safely hidden.', exact: true })).toBeVisible()
+    const history = await (await page.request.get('/api/check-ins?from=2026-12-25&to=2026-12-26')).json()
+    expect(history.checkIns).toEqual([])
+    await page.getByRole('button', { name: 'Retry connection', exact: true }).click()
+    await expect(page.locator('.tracking-note').first()).toContainText('Pacific/Kiritimati')
+  })
+
+  test('an unconfirmed settings response hides account data and refresh recovers the actually saved zone', async ({ page }) => {
+    await page.goto('/')
+    await signup(page)
+    await createHabit(page, 'Safely hidden routine')
+    let writes = 0
+    await page.route('**/api/auth/settings', async (route) => {
+      writes += 1
+      expect((await route.fetch()).status()).toBe(200)
+      await route.abort('failed')
+    })
+    await changeZone(page, 'Pacific/Kiritimati')
+    await expect(page.getByRole('heading', { name: 'Your account is safely hidden.', exact: true })).toBeVisible()
+    await expect(page.getByRole('heading', { name: 'Safely hidden routine', exact: true })).toHaveCount(0)
+    expect(writes).toBe(1)
+    await page.unroute('**/api/auth/settings')
+    await page.getByRole('button', { name: 'Retry connection', exact: true }).click()
+    await expect(page.locator('.tracking-note').first()).toContainText('Pacific/Kiritimati')
+    expect(await page.evaluate(() => JSON.stringify(localStorage))).not.toContain('Safely hidden routine')
+  })
+})
+
+test('account Insights calculates all history without downloading older check-ins into the browser', async ({ page }) => {
+  await page.goto('/')
+  const email = await signup(page)
+  await createHabit(page, 'Account streak routine')
+  const database = createDatabaseClient(process.env.DAYWELL_TEST_DATABASE_URL)
+  try {
+    const owner = await database.user.findUniqueOrThrow({ where: { email } })
+    const habit = await database.habit.findFirstOrThrow({ where: { userId: owner.id } })
+    await database.habit.update({ where: { id: habit.id }, data: { startDate: new Date('2026-12-01T00:00:00Z') } })
+    await database.checkIn.createMany({ data: ['2026-12-01', '2026-12-02', '2026-12-03', '2026-12-24', '2026-12-25'].map((date) => ({
+      habitId: habit.id, userId: owner.id, tracking: 'CHECKOFF', date: new Date(`${date}T00:00:00Z`),
+    })) })
+  } finally { await database.$disconnect() }
+  const historyRequests = []
+  page.on('request', (request) => {
+    if (request.url().includes('/api/check-ins?')) historyRequests.push(request.url())
+  })
+  await page.reload()
+  await expect(page.getByRole('button', { name: 'Undo completion for Account streak routine', exact: true })).toBeVisible()
+  await page.getByRole('link', { name: 'Insights', exact: true }).click()
+  const row = page.getByRole('list', { name: 'Habit streaks', exact: true }).getByRole('listitem')
+    .filter({ has: page.getByRole('heading', { name: 'Account streak routine', exact: true }) })
+  await expect(row).toContainText('Current streak2 days')
+  await expect(row).toContainText('Longest daily streak3 days')
+  expect(historyRequests.length).toBeGreaterThan(0)
+  expect(historyRequests.every((url) => new URL(url).searchParams.get('from') === '2026-12-21')).toBe(true)
+  expect(await page.evaluate(() => JSON.stringify(localStorage))).not.toContain('Account streak routine')
+  await page.reload()
+  await expect(row).toContainText('Longest daily streak3 days')
+})
+
+test('account Insights shows read failures without fake zeroes, retries, and hides stale-zone results', async ({ page }) => {
+  await page.goto('/')
+  await signup(page)
+  await createHabit(page, 'Private streak routine')
+  await page.getByRole('button', { name: 'Mark Private streak routine complete', exact: true }).click()
+  await expect(page.getByRole('button', { name: 'Undo completion for Private streak routine', exact: true })).toBeVisible()
+  await page.route('**/api/insights', (route) => route.fulfill({
+    status: 503, contentType: 'application/json', body: JSON.stringify({ error: 'Temporary insights outage' }),
+  }))
+  await page.getByRole('link', { name: 'Insights', exact: true }).click()
+  await expect(page.getByRole('alert')).toContainText('Streaks could not be loaded')
+  await expect(page.getByRole('list', { name: 'Habit streaks' })).toHaveCount(0)
+  await page.unroute('**/api/insights')
+  await page.getByRole('button', { name: 'Retry streaks', exact: true }).click()
+  await expect(page.getByRole('list', { name: 'Habit streaks' })).toContainText('Current streak1 day')
+  const { user } = await (await page.request.get('/api/auth/me')).json()
+  expect((await page.request.patch('/api/auth/settings', {
+    headers: { Origin: new URL(page.url()).origin },
+    data: { expectedTimeZone: user.timeZone, timeZone: user.timeZone === 'UTC' ? 'Pacific/Kiritimati' : 'UTC' },
+  })).status()).toBe(200)
+  await page.getByRole('link', { name: 'Today', exact: true }).click()
+  await page.getByRole('link', { name: 'Insights', exact: true }).click()
+  await expect(page.getByRole('heading', { name: 'Your account is safely hidden.', exact: true })).toBeVisible()
+  await expect(page.getByText('Private streak routine', { exact: true })).toHaveCount(0)
+})
+
+test('weekly reset notes stay independent between browser and account storage and account adjustments persist', async ({ page }) => {
+  await page.goto('/#reset')
+  await expect(page.getByLabel('What got in the way?', { exact: false })).toBeVisible()
+  await page.getByLabel('What got in the way?', { exact: false }).fill('Browser-only reflection')
+  await page.getByRole('button', { name: 'Preview weekly reset', exact: true }).click()
+  await page.getByRole('button', { name: 'Confirm weekly reset', exact: true }).click()
+  const browserSaved = await page.evaluate((key) => localStorage.getItem(key), localKey)
+  await signup(page)
+  await createHabit(page, 'Account reset routine')
+  await page.getByRole('button', { name: 'Mark Account reset routine complete', exact: true }).click()
+  await expect(page.getByRole('button', { name: 'Undo completion for Account reset routine', exact: true })).toBeVisible()
+  await page.getByRole('link', { name: 'Weekly reset', exact: true }).click()
+  await expect(page.getByLabel('What got in the way?', { exact: false })).toHaveValue('')
+  const habit = (await (await page.request.get('/api/habits')).json()).habits[0]
+  await page.getByLabel('What got in the way?', { exact: false }).fill('Account-only reflection')
+  await page.getByLabel('Routine adjustment', { exact: true }).selectOption(habit.id)
+  await page.getByLabel('Sunday', { exact: true }).uncheck()
+  await page.getByRole('button', { name: 'Preview weekly reset', exact: true }).click()
+  expect((await (await page.request.get('/api/weekly-reset')).json()).review).toBeNull()
+  await expect(page.getByRole('region', { name: 'Review your weekly reset', exact: true })).toContainText('Effective from 2026-12-26')
+  await page.getByRole('button', { name: 'Confirm weekly reset', exact: true }).click()
+  await expect(page.getByText('This week\'s saved reset last reviewed', { exact: false })).toBeVisible()
+  await page.reload()
+  await expect(page.getByLabel('What got in the way?', { exact: false })).toHaveValue('Account-only reflection')
+  expect(await page.evaluate((key) => localStorage.getItem(key), localKey)).toBe(browserSaved)
+  const updated = (await (await page.request.get('/api/habits')).json()).habits[0]
+  expect(updated.scheduleChanges[0].effectiveDate).toBe('2026-12-26')
+  expect(updated.scheduleChanges[0].weekdays).not.toContain(0)
+  await page.getByRole('button', { name: 'Log out', exact: true }).click()
+  await expect(page.getByLabel('What got in the way?', { exact: false })).toHaveValue('Browser-only reflection')
+})
+
+test('an uncertain reset save requires refresh and never automatically repeats a confirmed server write', async ({ page }) => {
+  await page.goto('/')
+  await signup(page)
+  await page.getByRole('link', { name: 'Weekly reset', exact: true }).click()
+  await page.getByLabel('What got in the way?', { exact: false }).fill('A confirmed server note')
+  let writes = 0
+  await page.route('**/api/weekly-reset', async (route) => {
+    if (route.request().method() !== 'PUT') return route.continue()
+    writes += 1
+    expect((await route.fetch()).status()).toBe(200)
+    await route.abort('failed')
+  })
+  await page.getByRole('button', { name: 'Preview weekly reset', exact: true }).click()
+  await page.getByRole('button', { name: 'Confirm weekly reset', exact: true }).click()
+  await expect(page.getByRole('alert')).toContainText('last request may already have reached the server')
+  expect(writes).toBe(1)
+  await page.unroute('**/api/weekly-reset')
+  await page.getByRole('button', { name: 'Refresh account', exact: true }).click()
+  await expect(page.getByLabel('What got in the way?', { exact: false })).toHaveValue('A confirmed server note')
+  const { review } = await (await page.request.get('/api/weekly-reset')).json()
+  expect(review.revision).toBe(0)
+  expect(writes).toBe(1)
+  expect(await page.evaluate(() => JSON.stringify(localStorage))).not.toContain('A confirmed server note')
+})
+
+test('AI reports stay optional in Browser-only and unconfigured Account modes without automatic generation', async ({ page }) => {
+  const calls = []
+  page.on('request', (request) => { if (request.url().includes('/api/ai/')) calls.push(request.url()) })
+  await page.goto('/#reset')
+  await expect(page.getByText('Available in Account mode only.', { exact: false })).toBeVisible()
+  await expect(page.getByRole('button', { name: 'Preview Gemini report', exact: true })).toHaveCount(0)
+  await page.route('**/api/weekly-reset', async (route) => {
+    if (route.request().method() !== 'GET') return route.continue()
+    const response = await route.fetch()
+    const data = await response.json()
+    await route.fulfill({ response, json: { ...data, aiReport: { enabled: false } } })
+  })
+  await signup(page)
+  await expect(page.getByText('Gemini is not configured on this server.', { exact: false })).toBeVisible()
+  await expect(page.getByRole('button', { name: 'Preview Gemini report', exact: true })).toHaveCount(0)
+  await expect(page.getByRole('button', { name: 'Preview weekly reset', exact: true })).toBeEnabled()
+  expect(calls).toEqual([])
+})
+
+async function prepareAiReport(page) {
+  await page.goto('/')
+  await signup(page)
+  await createHabit(page, 'Private habit not shared with Gemini')
+  await page.getByRole('button', { name: 'Mark Private habit not shared with Gemini complete', exact: true }).click()
+  await expect(page.getByRole('button', { name: 'Undo completion for Private habit not shared with Gemini', exact: true })).toBeVisible()
+  await page.getByRole('link', { name: 'Weekly reset', exact: true }).click()
+  await page.getByRole('button', { name: 'Preview Gemini report', exact: true }).click()
+}
+
+test('AI report generation requires counts-only preview and explicit consent and never applies an adjustment', async ({ page }) => {
+  let writes = 0
+  await page.route('**/api/ai/weekly-report', async (route) => {
+    writes += 1
+    const body = route.request().postDataJSON()
+    expect(body.consent).toBe(true)
+    expect(JSON.stringify(body.totals)).not.toContain('Private')
+    expect(JSON.stringify(body.totals)).not.toContain('2026-12-25')
+    await route.continue()
+  })
+  await prepareAiReport(page)
+  const before = await (await page.request.get('/api/habits')).json()
+  const preview = page.getByRole('region', { name: 'Review the data sent to Gemini', exact: true })
+  await expect(preview).toContainText('closedUnrecorded')
+  await expect(preview).not.toContainText('Private habit not shared with Gemini')
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true)
+  await expect(page.getByRole('button', { name: 'Generate Gemini report', exact: true })).toBeDisabled()
+  expect(writes).toBe(0)
+  await page.getByLabel('I agree to send only these totals to Google Gemini.', { exact: true }).check()
+  await page.getByRole('button', { name: 'Generate Gemini report', exact: true }).click()
+  await expect(page.getByRole('region', { name: 'AI-generated reflection', exact: true })).toContainText('You made room for your routine.')
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true)
+  expect(writes).toBe(1)
+  expect(await (await page.request.get('/api/habits')).json()).toEqual(before)
+  expect((await (await page.request.get('/api/weekly-reset')).json()).review).toBeNull()
+  expect(await page.evaluate(() => JSON.stringify(localStorage))).not.toContain('You made room for your routine.')
+  await page.reload()
+  await expect(page.getByRole('heading', { name: 'AI-generated reflection', exact: true })).toHaveCount(0)
+})
+
+test('an unavailable AI report does not block saving a normal weekly reset or retry automatically', async ({ page }) => {
+  await prepareAiReport(page)
+  let writes = 0
+  await page.route('**/api/ai/weekly-report', (route) => {
+    writes += 1
+    return route.fulfill({ status: 502, contentType: 'application/json', body: JSON.stringify({ error: 'The AI provider is unavailable.' }) })
+  })
+  await page.getByLabel('I agree to send only these totals to Google Gemini.', { exact: true }).check()
+  await page.getByRole('button', { name: 'Generate Gemini report', exact: true }).click()
+  await expect(page.getByRole('alert')).toContainText('AI provider is unavailable')
+  await page.getByLabel('What got in the way?', { exact: false }).fill('This note is never shared with AI.')
+  await page.getByRole('button', { name: 'Preview weekly reset', exact: true }).click()
+  await page.getByRole('button', { name: 'Confirm weekly reset', exact: true }).click()
+  await expect(page.getByText("This week's saved reset last reviewed", { exact: false })).toBeVisible()
+  expect(writes).toBe(1)
+})
+
+test('leaving during AI generation discards late results and stale previews require a fresh review', async ({ page }) => {
+  await page.addInitScript(() => {
+    const send = window.fetch
+    window.fetch = (input, options) => String(input).includes('/api/ai/weekly-report')
+      ? send(input, { ...options, signal: undefined }) : send(input, options)
+  })
+  await prepareAiReport(page)
+  let finish
+  let completed
+  const handled = new Promise((resolve) => { completed = resolve })
+  await page.route('**/api/ai/weekly-report', async (route) => {
+    await new Promise((resolve) => { finish = resolve })
+    await route.fulfill({ status: 200, json: {
+      date: '2026-12-25', report: { summary: 'Old hidden report', wins: ['Old win'], reflection: 'Old reflection', nextStep: 'Old suggestion' },
+    } })
+    completed()
+  })
+  await page.getByLabel('I agree to send only these totals to Google Gemini.', { exact: true }).check()
+  await page.getByRole('button', { name: 'Generate Gemini report', exact: true }).click()
+  await expect.poll(() => typeof finish).toBe('function')
+  await expect(page.getByRole('button', { name: 'Generating report...', exact: true })).toBeDisabled()
+  await page.getByRole('link', { name: 'Today', exact: true }).click()
+  finish()
+  await handled
+  await page.unroute('**/api/ai/weekly-report')
+  await page.getByRole('link', { name: 'Weekly reset', exact: true }).click()
+  await expect(page.getByText('Old hidden report', { exact: true })).toHaveCount(0)
+  await page.getByRole('button', { name: 'Preview Gemini report', exact: true }).click()
+  await page.route('**/api/ai/weekly-report', (route) => route.fulfill({
+    status: 409, json: { error: 'Your statistics changed. Refresh account before generating.', code: 'AI_PREVIEW_CHANGED' },
+  }))
+  await page.getByLabel('I agree to send only these totals to Google Gemini.', { exact: true }).check()
+  await page.getByRole('button', { name: 'Generate Gemini report', exact: true }).click()
+  await expect(page.getByRole('alert')).toContainText('statistics changed')
+  await expect(page.getByRole('region', { name: 'Review the data sent to Gemini', exact: true })).toHaveCount(0)
+  await expect(page.getByRole('button', { name: 'Preview weekly reset', exact: true })).toBeEnabled()
+})
+
+test('two account screens remain isolated, and quantity, archive, restore, and deletion use the API', async ({ page }) => {
+  await page.goto('/')
+  const firstEmail = await signup(page)
+  await page.getByRole('button', { name: 'New habit', exact: true }).click()
+  await page.getByLabel('Habit name').fill('Read some pages')
+  await page.getByLabel('Tracking type').selectOption('quantity')
+  await page.getByLabel('Unit', { exact: true }).fill('pages')
+  await page.getByLabel('Normal target').fill('20')
+  await page.getByLabel('Busy-day target').fill('5')
+  await page.getByRole('button', { name: 'Create habit', exact: true }).click()
+  await expect(page.getByRole('dialog')).toHaveCount(0)
+  await page.getByRole('button', { name: 'Record progress for Read some pages' }).click()
+  await page.getByLabel("Today's total (pages)").fill('8.5')
+  await page.getByRole('button', { name: 'Save progress', exact: true }).click()
+  await expect(page.getByRole('dialog')).toHaveCount(0)
+  await expect(page.getByRole('list', { name: 'Your habits' })).toContainText('Busy-day target met')
+  await page.getByRole('button', { name: 'Edit habit: Read some pages' }).click()
+  await expect(page.getByLabel('Tracking type')).toBeDisabled()
+  await page.getByLabel('Normal target').fill('30')
+  await page.getByRole('button', { name: 'Save changes', exact: true }).click()
+  await expect(page.getByRole('dialog')).toHaveCount(0)
+  await page.getByRole('link', { name: 'Week', exact: true }).click()
+  await expect(page.getByRole('button', { name: /Read some pages on 2026-12-25/ })).toContainText('8.5 pages')
+  await page.getByRole('button', { name: /Read some pages on 2026-12-25/ }).click()
+  await page.getByLabel('Total for this date (pages)').fill('10')
+  await page.getByRole('button', { name: 'Save progress', exact: true }).click()
+  await expect(page.getByRole('dialog')).toHaveCount(0)
+  await page.getByRole('button', { name: 'Log out', exact: true }).click()
+  const secondEmail = await signup(page)
+  await expect(page.getByText('Read some pages', { exact: true })).toHaveCount(0)
+  await createHabit(page, 'Second account habit')
+  await page.getByRole('button', { name: 'Log out', exact: true }).click()
+  await login(page, firstEmail)
+  await expect(page.getByText('Second account habit', { exact: true })).toHaveCount(0)
+  await page.getByRole('link', { name: 'My habits', exact: true }).click()
+  await page.getByRole('button', { name: 'Archive habit: Read some pages' }).click()
+  await expect(page.getByRole('heading', { name: 'Read some pages', exact: true })).toHaveCount(0)
+  await page.getByRole('button', { name: 'Archived', exact: true }).click()
+  await page.getByRole('button', { name: 'Restore habit: Read some pages' }).click()
+  await page.getByRole('button', { name: 'Active', exact: true }).click()
+  await page.getByRole('button', { name: 'Delete habit: Read some pages' }).click()
+  await expect(page.getByRole('dialog')).toContainText('from your account')
+  await page.getByRole('button', { name: 'Delete permanently', exact: true }).click()
+  await expect(page.getByRole('dialog')).toHaveCount(0)
+  await page.reload()
+  await expect(page.getByRole('heading', { name: 'Read some pages', exact: true })).toHaveCount(0)
+  expect(secondEmail).not.toBe(firstEmail)
+})
+
+test('invalid signup and failed login leave the browser routine intact', async ({ page }) => {
+  await page.goto('/')
+  await createHabit(page, 'Local only')
+  await page.getByRole('button', { name: 'Sign in', exact: true }).click()
+  await expect(page.getByLabel('Email address')).toBeFocused()
+  await page.getByLabel('Email address').fill(`${randomUUID()}@example.test`)
+  await page.getByLabel('Password', { exact: true }).fill(password)
+  await page.getByRole('dialog').getByRole('button', { name: 'Sign in', exact: true }).click()
+  await expect(page.getByRole('alert')).toContainText('Email or password is incorrect')
+  await page.getByRole('button', { name: 'New here? Create an account' }).click()
+  await page.getByLabel('Email address').fill(`${randomUUID()}@example.test`)
+  await page.getByLabel('Password', { exact: true }).fill(password)
+  await page.getByLabel('Confirm password').fill('Another password')
+  await page.getByRole('button', { name: 'Create account', exact: true }).click()
+  await expect(page.getByRole('alert')).toContainText('passwords do not match')
+  await page.getByRole('button', { name: 'Close dialog' }).click()
+  await expect(page.getByRole('heading', { name: 'Local only', exact: true })).toBeVisible()
+})
+
+test('a failed account write is not claimed as saved, and refresh recovers without local fallback', async ({ page }) => {
+  await page.goto('/')
+  await signup(page)
+  await page.route('**/api/habits', async (route) => {
+    if (route.request().method() === 'POST') await route.abort()
+    else await route.continue()
+  })
+  await page.getByRole('button', { name: 'New habit', exact: true }).click()
+  await page.getByLabel('Habit name').fill('Unsaved account habit')
+  await page.getByRole('button', { name: 'Create habit', exact: true }).click()
+  await expect(page.getByRole('dialog').getByRole('alert')).toContainText('Refresh account before retrying')
+  await expect(page.getByRole('dialog')).toBeVisible()
+  await expect(page.getByText('Habit created.', { exact: true })).toHaveCount(0)
+  expect(await page.evaluate((key) => localStorage.getItem(key), localKey)).toBeNull()
+  await page.unroute('**/api/habits')
+  await page.getByRole('dialog').getByRole('button', { name: 'Refresh account', exact: true }).click()
+  await expect(page.getByRole('dialog')).toHaveCount(0)
+  await createHabit(page, 'Saved after reconnecting')
+})
+
+test('an edit stale in another tab requires a refresh instead of overwriting newer values', async ({ page, context }) => {
+  await page.goto('/')
+  await signup(page)
+  await createHabit(page, 'Original account habit')
+  const other = await context.newPage()
+  await other.clock.install({ time: new Date('2026-12-25T10:00:00Z') })
+  await other.goto('/')
+  await other.getByRole('button', { name: 'Edit habit: Original account habit' }).click()
+  await page.getByRole('button', { name: 'Edit habit: Original account habit' }).click()
+  await page.getByLabel('Habit name').fill('Newer account habit')
+  await page.getByRole('button', { name: 'Save changes', exact: true }).click()
+  await expect(page.getByRole('dialog')).toHaveCount(0)
+  await other.getByLabel('Habit name').fill('Stale account habit')
+  await other.getByRole('button', { name: 'Save changes', exact: true }).click()
+  await expect(other.getByRole('alert')).toContainText('This habit changed')
+  await other.getByRole('dialog').getByRole('button', { name: 'Refresh account', exact: true }).click()
+  await expect(other.getByRole('heading', { name: 'Newer account habit', exact: true })).toBeVisible()
+  await expect(other.getByRole('heading', { name: 'Stale account habit', exact: true })).toHaveCount(0)
+  await other.close()
+})
+
+test('logging out hides account records in other open tabs and a failed logout hides them too', async ({ page, context }) => {
+  await page.goto('/')
+  const email = await signup(page)
+  await createHabit(page, 'Private account habit')
+  const other = await context.newPage()
+  await other.goto('/')
+  await expect(other.getByRole('heading', { name: 'Private account habit', exact: true })).toBeVisible()
+  await page.getByRole('button', { name: 'Log out', exact: true }).click()
+  await expect(other.getByRole('heading', { name: 'Your account is safely hidden.' })).toBeVisible()
+  await expect(other.getByText('Private account habit', { exact: true })).toHaveCount(0)
+  await login(page, email)
+  await page.route('**/api/auth/logout', (route) => route.abort())
+  await page.getByRole('button', { name: 'Log out', exact: true }).click()
+  await expect(page.getByRole('alert')).toContainText('Sign-out could not be confirmed')
+  await expect(page.getByText('Private account habit', { exact: true })).toHaveCount(0)
+  await other.close()
+})
+
+test('expired sessions hide account data rather than saving the next edit to browser storage', async ({ page, context }) => {
+  await page.goto('/')
+  await signup(page)
+  await createHabit(page, 'Account check-in')
+  await context.clearCookies()
+  await page.getByRole('button', { name: 'Mark Account check-in complete' }).click()
+  await expect(page.getByRole('heading', { name: 'Your account is safely hidden.' })).toBeVisible()
+  expect(await page.evaluate((key) => localStorage.getItem(key), localKey)).toBeNull()
+  await page.getByRole('button', { name: 'Continue in Browser-only mode' }).click()
+  await expect(page.getByRole('note')).toContainText('Saved on this browser only')
+})
+
+test('slow account saves disable repeat submission and the account form fits a narrow screen', async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 740 })
+  await page.goto('/')
+  await signup(page)
+  let finish
+  await page.route('**/api/habits', async (route) => {
+    if (route.request().method() === 'POST') {
+      await new Promise((resolve) => { finish = resolve })
+    }
+    await route.continue()
+  })
+  await page.getByRole('button', { name: 'New habit', exact: true }).click()
+  await page.getByLabel('Habit name').fill('One account habit')
+  await page.getByRole('button', { name: 'Create habit', exact: true }).click()
+  await expect(page.getByRole('button', { name: 'Create habit', exact: true })).toBeDisabled()
+  await expect(page.getByRole('button', { name: 'Close dialog' })).toBeDisabled()
+  expect(await page.getByRole('dialog').evaluate((element) => element.scrollWidth <= element.clientWidth)).toBe(true)
+  await expect.poll(() => typeof finish).toBe('function')
+  finish()
+  await expect(page.getByRole('dialog')).toHaveCount(0)
+  await expect(page.getByRole('heading', { name: 'One account habit', exact: true })).toBeVisible()
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true)
+})
+
+test('older weekly history loads on demand and locks tracking even outside the loaded week', async ({ page }) => {
+  await page.goto('/')
+  const email = await signup(page)
+  await createHabit(page, 'Older reading')
+  await createHabit(page, 'Another routine')
+  const database = createDatabaseClient(process.env.DAYWELL_TEST_DATABASE_URL)
+  try {
+    const owner = await database.user.findUniqueOrThrow({ where: { email } })
+    const older = await database.habit.findFirstOrThrow({ where: { userId: owner.id, name: 'Older reading' } })
+    await database.habit.update({ where: { id: older.id }, data: { startDate: new Date('2026-12-01T00:00:00Z') } })
+    await database.checkIn.create({ data: {
+      habitId: older.id, userId: owner.id, tracking: 'CHECKOFF', date: new Date('2026-12-11T00:00:00Z'),
+    } })
+  } finally { await database.$disconnect() }
+  await page.route('**/api/habits?*', async (route) => {
+    const url = new URL(route.request().url())
+    url.searchParams.set('limit', '1')
+    await route.fulfill({ response: await route.fetch({ url: url.toString() }) })
+  })
+  await page.reload()
+  await expect(page.getByRole('heading', { name: 'Another routine', exact: true })).toBeVisible()
+  await page.getByRole('button', { name: 'Edit habit: Older reading' }).click()
+  await expect(page.getByLabel('Tracking type')).toBeDisabled()
+  await page.getByRole('button', { name: 'Cancel', exact: true }).click()
+  await page.getByRole('link', { name: 'Week', exact: true }).click()
+  await page.getByRole('button', { name: 'Previous week' }).click()
+  await expect(page.getByRole('button', { name: 'Previous week' })).toBeEnabled()
+  await page.getByRole('button', { name: 'Previous week' }).click()
+  const cell = page.getByRole('button', { name: /Older reading on 2026-12-11/ })
+  await expect(cell).toContainText('Done')
+  await cell.click()
+  await page.getByLabel('Completed on this date').uncheck()
+  await page.getByRole('button', { name: 'Save check-in', exact: true }).click()
+  await expect(page.getByRole('dialog')).toHaveCount(0)
+  await expect(cell).toContainText('No record')
+})
+
+test.describe('account time zones', () => {
+  test.use({ timezoneId: 'Pacific/Kiritimati' })
+  test('an account keeps its own date when opened from a different browser time zone', async ({ page, browser }) => {
+    await page.goto('/')
+    await signup(page)
+    await createHabit(page, 'Island routine')
+    const state = await page.context().storageState()
+    const context = await browser.newContext({ storageState: { cookies: state.cookies, origins: [] }, timezoneId: 'Pacific/Honolulu' })
+    const other = await context.newPage()
+    try {
+      await other.clock.install({ time: new Date('2026-12-25T10:00:00Z') })
+      await other.goto('/')
+      await expect(other.getByRole('heading', { name: 'Island routine', exact: true })).toBeVisible()
+      await expect(other.locator('.tracking-note').first()).toContainText('Pacific/Kiritimati')
+      await other.getByRole('button', { name: 'Mark Island routine complete' }).click()
+      await expect(other.getByRole('button', { name: 'Undo completion for Island routine' })).toBeVisible()
+      await other.getByRole('link', { name: 'Week', exact: true }).click()
+      await expect(other.getByRole('button', { name: /Island routine on 2026-12-26/ })).toContainText('Done')
+    } finally { await context.close() }
+  })
+})
